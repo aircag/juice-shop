@@ -1,0 +1,108 @@
+name: Release Validation
+
+on:
+  push:
+    branches:
+      - 'release/**'
+  pull_request:
+    branches:
+      - 'release/**'
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  validation:
+    name: Compliance, lint and tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Ensure release branch naming
+        run: |
+          set -euo pipefail
+          branch="${GITHUB_REF_NAME:-${GITHUB_HEAD_REF}}"
+          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
+            branch="${GITHUB_HEAD_REF}"
+          fi
+          if [[ "$branch" =~ ^(release/[a-z0-9._-]+|dev)$ ]]; then
+            echo "Branch name ${branch} accepted for release workflow."
+          else
+            echo "::error::Branch name ${branch} must be release/<slug> (or dev when promoting)." >&2
+            exit 1
+          fi
+        shell: bash
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install pre-commit
+        run: pip install --upgrade pre-commit
+      - name: Run pre-commit checks
+        run: pre-commit run --all-files --hook-stage pre-commit
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+      - name: Install dependencies
+        run: npm ci
+      - name: Run lint
+        run: npm run lint
+      - name: Execute unit tests
+        run: npm test
+      - name: Run npm audit (high severity threshold)
+        run: npm audit --audit-level=high --production
+
+  codeql:
+    name: CodeQL SAST
+    needs: validation
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: javascript-typescript
+      - name: Autobuild
+        uses: github/codeql-action/autobuild@v3
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v3
+
+  dast:
+    name: OWASP ZAP baseline scan
+    needs: validation
+    runs-on: ubuntu-latest
+    services:
+      juice-shop:
+        image: bkimminich/juice-shop
+        ports:
+          - 3000:3000
+        options: >-
+          --health-cmd="curl -f http://localhost:3000" --health-interval=10s --health-timeout=5s --health-retries=10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Wait for application readiness
+        run: |
+          set -euo pipefail
+          for i in {1..30}; do
+            if curl -fs http://juice-shop:3000; then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::Juice Shop service failed to become ready"
+          exit 1
+      - name: Run OWASP ZAP baseline scan
+        uses: zaproxy/action-baseline@v0.10.0
+        with:
+          target: 'http://juice-shop:3000'
+          rules_file_name: '.zap/rules.tsv'
+          cmd_options: '-a'
